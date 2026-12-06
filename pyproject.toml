@@ -20,6 +20,9 @@ dependencies = [
     "pyyaml"
 ]
 
+[project.optional-dependencies]
+s3 = ["boto3"]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

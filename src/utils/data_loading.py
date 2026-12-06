@@ -4,6 +4,8 @@ import pandas as pd
 import json
 from pathlib import Path
 
+from .s3_loading import resolve_session
+
 verbose = True
 
 # -----------------------------
@@ -22,9 +24,13 @@ def _read_json(path: str) -> dict:
 
 def load_channel_info(base_path: str) -> tuple[dict[str], bool] :
     """  Read task logic and/or rig input JSON files to extract channel configuration and rig info and returns them as a dict. 
-    It also detects whether the task is a calibration task and returns it as a bool.   """
-    
-    tsk_lgc = _read_json(f"{base_path}/behavior/Logs/tasklogic_input.json")
+    It also detects whether the task is a calibration task and returns it as a bool.
+
+    `base_path` may be a local folder or an `s3://bucket/session` URI.   """
+
+    base_path = resolve_session(base_path)
+
+    tsk_lgc = _read_json(str(Path(base_path) / "behavior" / "Logs" / "tasklogic_input.json"))
  
     channel_cfg = {}
     if tsk_lgc.get("name") == "OlfactometerCalibration" and "channel_config" in tsk_lgc.get("task_parameters", {}):
@@ -41,7 +47,7 @@ def load_channel_info(base_path: str) -> tuple[dict[str], bool] :
 
     elif tsk_lgc.get("name") == "OlfactometerCalibration":
         is_calibration = True
-        rig_data = _read_json(f"{base_path}/behavior/Logs/rig_input.json")
+        rig_data = _read_json(str(Path(base_path) / "behavior" / "Logs" / "rig_input.json"))
         for num in range(0, 4):
             try:
                 channel_cfg["Channel"+str(num)] = {}
@@ -66,7 +72,7 @@ def load_channel_info(base_path: str) -> tuple[dict[str], bool] :
 
     else:
         is_calibration = False
-        rig_data = _read_json(f"{base_path}/behavior/Logs/rig_input.json")
+        rig_data = _read_json(str(Path(base_path) / "behavior" / "Logs" / "rig_input.json"))
         for num in range(0, 4):
             print("aaaa", rig_data["harp_olfactometer"]["calibration"]["input"]["channel_config"])
             try:
@@ -89,8 +95,9 @@ def load_rig_info(base_path: str) -> dict[str, str] :
     dict
         {"computer_name": "DTXXXXXXX", "rig_name": "YY"}
     """
+    base_path = resolve_session(base_path)
     # LOAD RIG INFO (COMPUTER AND RIG NAME) 
-    rig_data = _read_json(f"{base_path}/behavior/Logs/rig_input.json")
+    rig_data = _read_json(str(Path(base_path) / "behavior" / "Logs" / "rig_input.json"))
     
     rig_info = {}  # initialize as dict
     rig_info["computer_name"] = rig_data["computer_name"]
@@ -107,9 +114,19 @@ def load_sw_register(base_path: str, register: str) -> pd.DataFrame:
     Reads a register, such as ActivePatch, ActiveSite, or any of the others located in the <base_path>/behavior/SoftwareEvents directory. 
     Returns a dataframe with these columns: 'timestamp' and the flattened keys from 'data' 
     """ 
+    base_path = resolve_session(base_path)
 
     rows = []
-    path = Path(base_path) / "behavior" / "SoftwareEvents" / f"{register}.json"
+    events_dir = Path(base_path) / "behavior" / "SoftwareEvents"
+    path = events_dir / f"{register}.json"
+    if not path.exists():
+        available = sorted(p.stem for p in events_dir.glob("*.json")) if events_dir.is_dir() else []
+        raise FileNotFoundError(
+            f"Software event '{register}' not found in {events_dir}. "
+            f"Available: {available}. "
+            "Note that calibration sessions do not record foraging registers "
+            "such as ActivePatch or ActiveSite."
+        )
     with path.open("r") as f:
         for line in f:
             obj = json.loads(line)
@@ -126,17 +143,18 @@ def load_olf_registers(base_path: str) -> dict[str, pd.DataFrame|pd.Series]:
     """
     Reads the registers from the harp files and returns a dictionary, where the keys correspond to olfactometer registers and are pd.DataFrames.
     """ 
+    base_path = resolve_session(base_path)
     register_dict = {}
-    OlfReader = harp.create_reader(base_path + "/behavior/Olfactometer.harp", include_common_registers=False)
+    OlfReader = harp.create_reader(str(Path(base_path) / "behavior" / "Olfactometer.harp"), include_common_registers=False)
 
     for name, reg in OlfReader.registers.items():
         register_dict[name] = reg.read()
 
-    dirs = [entry.name for entry in os.scandir(base_path + "/behavior") if entry.is_dir()]
+    dirs = [entry.name for entry in os.scandir(Path(base_path) / "behavior") if entry.is_dir()]
     for i in range(1, 10):
         if f"OlfactometerExtension{i}.harp" in dirs:
             if verbose: print(f"Found OlfactometerExtension{i}. Loading its registers and saving them as *_m{i}")
-            MultiplexReader = harp.create_reader(base_path + f"/behavior/OlfactometerExtension{i}.harp", include_common_registers=False)
+            MultiplexReader = harp.create_reader(str(Path(base_path) / "behavior" / f"OlfactometerExtension{i}.harp"), include_common_registers=False)
             for name, reg in MultiplexReader.registers.items():
                 register_dict[name+f"_m{i}"] = reg.read()
 
@@ -148,8 +166,9 @@ def load_olf_and_alog(base_path: str, alog_channel: str = 'Channel0') -> dict[st
         -The 'Analog' key contains a pd.Series of the PID signal recorded from <channel>, 
         -The other keys correspond to olfactometer registers and are pd.DataFrames.
     """ 
+    base_path = resolve_session(base_path)
     register_dict = load_olf_registers(base_path)
-    AlogReader = harp.create_reader(base_path+ "/behavior/AnalogInput.harp", include_common_registers=False)
+    AlogReader = harp.create_reader(str(Path(base_path) / "behavior" / "AnalogInput.harp"), include_common_registers=False)
     register_dict['Analog'] = AlogReader.AnalogData.read()[alog_channel]
 
     return register_dict
@@ -157,8 +176,9 @@ def load_olf_and_alog(base_path: str, alog_channel: str = 'Channel0') -> dict[st
 def available_devices(base_path: str) -> list[str]:
     """Reads the behavior folder and returns a list of possible harp device files to read registers from. 
     This is useful to detect which registers are available in a given folder, as some sessions may not have all the registers""" 
+    base_path = resolve_session(base_path)
     devices = []
-    for file in os.listdir(base_path + "/behavior"):
+    for file in os.listdir(Path(base_path) / "behavior"):
         if file.endswith(".harp"):
             devices.append(file)
     
@@ -166,6 +186,7 @@ def available_devices(base_path: str) -> list[str]:
 
 def possible_registers(base_path: str, harp_name: str) -> list[str]:
     """Returns a list of possible registers to read from a given HARP device folder. Useful to detect which registers are available in a given device."""
+    base_path = resolve_session(base_path)
     registers = read_harp_register(base_path, harp_name, register_name=None)  # This will raise an error if the device doesn't exist
     return sorted(registers.keys())
 
@@ -184,8 +205,9 @@ def read_harp_register(
       - str   -> read one -> DataFrame (unless always_dict=True -> dict)
       - list  -> read many -> dict[str, DataFrame]
     """
+    base_path = resolve_session(base_path)
 
-    device_path = os.path.join(base_path, "behavior", harp_name)
+    device_path = str(Path(base_path) / "behavior" / harp_name)
     reader = harp.create_reader(device_path, include_common_registers=include_common_registers)
 
     def _read_one(name: str) -> pd.DataFrame:
