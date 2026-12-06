@@ -59,22 +59,26 @@ def _events_dir(base_path) -> Path:
     return Path(resolve_session(base_path)) / "behavior" / "SoftwareEvents"
 
 
-def load_channel_names(base_path) -> dict[int, str]:
-    """{channel: odorant} from the rig file, falling back to the old calibration task-logic
-    format. Returns {} if neither has it; it is only used for labels."""
+def load_channel_names(base_path, olfactometer: int = 0) -> dict[int, str]:
+    """{channel: odorant} of one olfactometer (0 = main, i = i-th extension) from the rig file,
+    falling back to the old calibration task-logic format for the main one. Returns {} if
+    nothing is found; it is only used for labels."""
     logs = Path(resolve_session(base_path)) / "behavior" / "Logs"
     candidates = []
     try:
         rig = json.loads((logs / "rig_input.json").read_text())
-        cal = (rig.get("harp_olfactometer") or {}).get("calibration") or {}
-        candidates += [cal.get("channel_config"), (cal.get("input") or {}).get("channel_config")]
+        configs = [rig.get("harp_olfactometer")] + list(rig.get("harp_olfactometer_extension") or [])
+        if olfactometer < len(configs):
+            cal = (configs[olfactometer] or {}).get("calibration") or {}
+            candidates += [cal.get("channel_config"), (cal.get("input") or {}).get("channel_config")]
     except FileNotFoundError:
         pass
-    try:
-        task = json.loads((logs / "tasklogic_input.json").read_text())
-        candidates.append((task.get("task_parameters") or {}).get("channel_config"))
-    except FileNotFoundError:
-        pass
+    if olfactometer == 0:
+        try:
+            task = json.loads((logs / "tasklogic_input.json").read_text())
+            candidates.append((task.get("task_parameters") or {}).get("channel_config"))
+        except FileNotFoundError:
+            pass
     for cfg in candidates:
         if cfg:
             return {int(k): (v or {}).get("odorant") for k, v in cfg.items()}
@@ -86,7 +90,6 @@ def load_orders(base_path) -> pd.DataFrame:
 
     Uses OdorChannel.json (calibration) if present, else ArmOdor.json (VR foraging).
     """
-    names = load_channel_names(base_path)
     events = _events_dir(base_path)
 
     if (events / "OdorChannel.json").exists():
@@ -115,8 +118,10 @@ def load_orders(base_path) -> pd.DataFrame:
     else:
         raise FileNotFoundError(f"Neither OdorChannel.json nor ArmOdor.json in {events}")
 
-    orders["odorant"] = orders["expected"].apply(
-        lambda chs: " + ".join(str(names.get(c, f"ch{c}")) for c in chs) or "(none)")
+    names = {olf: load_channel_names(base_path, olf) for olf in orders["olfactometer"].unique()}
+    orders["odorant"] = [
+        " + ".join(str(names[olf].get(c) or f"ch{c}") for c in chs) or "(none)"
+        for olf, chs in zip(orders["olfactometer"], orders["expected"])]
 
     # Calibration sessions log the phase; VR foraging sessions do not.
     if (events / "IsEndValveCalibration.json").exists():
