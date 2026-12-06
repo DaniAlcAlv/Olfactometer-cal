@@ -17,14 +17,18 @@ dependencies = [
     "matplotlib",
     "seaborn",
     "scipy",
-    "pyyaml"
+    "pyyaml",
+    "jinja2",
+    "boto3>=1.44.19",
 ]
-
-[project.optional-dependencies]
-s3 = ["boto3"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.3.0",
+]

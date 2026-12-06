@@ -131,7 +131,11 @@ def load_sw_register(base_path: str, register: str) -> pd.DataFrame:
         for line in f:
             obj = json.loads(line)
             row = {"timestamp": obj["timestamp"]}
-            row.update(obj["data"])
+            data = obj["data"]
+            if isinstance(data, dict):
+                row.update(data)          # e.g. OdorChannel -> Item1, Item2
+            else:
+                row[register] = data      # scalar events, e.g. IsEndValveCalibration -> bool
             rows.append(row)
     return pd.DataFrame(rows)
 
