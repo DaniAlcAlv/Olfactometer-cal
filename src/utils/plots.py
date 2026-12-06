@@ -244,7 +244,7 @@ def draw_general_graph(
 
     return fig, ax
 
-def draw_groups_of_pulses(groups_of_pulses: dict[str, PulseGroup]) -> None:
+def draw_groups_of_pulses(groups_of_pulses: dict[str, PulseGroup], save_path: str | None = None, show: bool = True) -> plt.Figure:
     """Plot each group of pulses in a shared 3x2 grid, robust to empty groups and attributes."""
     # Create a fixed 3x2 grid like your original code
     fig, axes = plt.subplots(3, 2, figsize=(16, 12), sharex=True)
@@ -330,7 +330,11 @@ def draw_groups_of_pulses(groups_of_pulses: dict[str, PulseGroup]) -> None:
     # Label bottom subplot's x-axis
     axes[-1].set_xlabel("Time (s)")
     plt.tight_layout()
-    plt.show()
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    return fig
 
 def plot_combined_group_dashboard(
         ax:plt.Axes, 

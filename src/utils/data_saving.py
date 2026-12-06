@@ -1,11 +1,13 @@
-import pandas as pd 
+import pandas as pd
+import matplotlib.pyplot as plt
+from utils.plots import draw_groups_of_pulses
 
 verbose = True
 
 # -----------------------------
-# Saving data
+# Saving data to csv and png
 # -----------------------------
-def save_pulses_to_csv(groups_of_pulses: dict, csv_name: str) -> pd.DataFrame:
+def save_pulses(groups_of_pulses: dict, path: str) -> pd.DataFrame:
     rows = []
 
     for group in groups_of_pulses.values():
@@ -28,5 +30,9 @@ def save_pulses_to_csv(groups_of_pulses: dict, csv_name: str) -> pd.DataFrame:
         rows.append(all_info_dict)
 
     df = pd.DataFrame(rows)
-    df.to_csv(f"../saved/{csv_name}.csv", index=False)
+    df.to_csv(f"{path}/summary.csv", index=False)
+
+    fig = draw_groups_of_pulses(groups_of_pulses, save_path=f"{path}/pulses.png", show=False)
+    plt.close(fig)
+
     return df
