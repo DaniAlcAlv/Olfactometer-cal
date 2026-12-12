@@ -20,6 +20,7 @@ Only the ``OdorValveState`` register is read, so a session downloaded with
 """
 
 import json
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -357,20 +358,24 @@ def check_sites(base_path, max_latency_s=MAX_LATENCY_S, carrier_channels=CARRIER
 # -----------------------------
 
 def check_session(base_path, max_latency_s=MAX_LATENCY_S, carrier_channels=CARRIER_CHANNELS,
-                  strict_first_open=STRICT_FIRST_OPEN) -> dict:
+                  strict_first_open=STRICT_FIRST_OPEN, results=None, sites=None) -> dict:
     """One summary row for a session: PASS, FAIL or ERROR, plus the numbers behind it.
 
     S3 sessions are fetched with CHECK_INCLUDE (~1.4 MB). Never raises: a session that
     cannot be checked comes back as status ERROR with the reason.
+
+    ``results`` (from :func:`check_orders`) and ``sites`` (from :func:`check_sites`) can be
+    passed when already computed, to summarise them without checking again.
     """
     name = Path(str(base_path).rstrip("/")).name
     row = {"session": name, "status": "ERROR", "orders_ok": None, "orders_judged": None,
            "not_judged": None, "sites_ok": None, "sites": None, "max_conflict_ms": None,
            "fault": None, "first_failure": None, "error": None, "uri": str(base_path)}
     try:
-        local = resolve_session(base_path, include=CHECK_INCLUDE)
-        results, _ = check_orders(local, max_latency_s, carrier_channels, strict_first_open)
-        sites = check_sites(local, max_latency_s, carrier_channels)
+        if results is None:
+            local = resolve_session(base_path, include=CHECK_INCLUDE)
+            results, _ = check_orders(local, max_latency_s, carrier_channels, strict_first_open)
+            sites = check_sites(local, max_latency_s, carrier_channels)
 
         judged = results[results["judged"]]
         failed = judged[~judged["match"]]
@@ -414,22 +419,29 @@ def check_sessions(sessions, max_workers: int = 8, **kwargs) -> pd.DataFrame:
 
     Sessions are downloaded ``max_workers`` at a time in background threads, and each one is
     checked as soon as its files arrive, so downloading and checking overlap. A first run of
-    100 sessions takes ~1-2 min instead of ~10. ``max_workers=1`` downloads one at a time.
+    100 sessions takes ~1-2 min instead of ~10. ``max_workers=1`` (and the browser, which has
+    no threads) runs them one at a time.
     """
     metas = [s if isinstance(s, dict) else {"uri": s} for s in sessions]
     rows = [None] * len(metas)
     width = len(str(len(metas)))
 
-    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
-        pending = {pool.submit(_prefetch, m["uri"]): i for i, m in enumerate(metas)}
-        for done, future in enumerate(as_completed(pending), 1):
-            i = pending[future]
-            meta = metas[i]
-            row = check_session(meta["uri"], **kwargs)
-            row.update({k: meta.get(k) for k in ("instrument_id", "acquisition_type", "acquired")
-                        if k in meta})
-            rows[i] = row
-            print(f"[{done:>{width}}/{len(metas)}] {row['status']:<5} {row['session']}", flush=True)
+    def finish(done, i):
+        meta = metas[i]
+        row = check_session(meta["uri"], **kwargs)
+        row.update({k: meta.get(k) for k in ("instrument_id", "acquisition_type", "acquired")
+                    if k in meta})
+        rows[i] = row
+        print(f"[{done:>{width}}/{len(metas)}] {row['status']:<5} {row['session']}", flush=True)
+
+    if int(max_workers) <= 1 or sys.platform == "emscripten":   # no threads in the browser
+        for done, i in enumerate(range(len(metas)), 1):
+            finish(done, i)
+    else:
+        with ThreadPoolExecutor(max_workers=int(max_workers)) as pool:
+            pending = {pool.submit(_prefetch, m["uri"]): i for i, m in enumerate(metas)}
+            for done, future in enumerate(as_completed(pending), 1):
+                finish(done, pending[future])
 
     table = pd.DataFrame(rows)
     for col in ("orders_ok", "orders_judged", "not_judged", "sites_ok", "sites"):

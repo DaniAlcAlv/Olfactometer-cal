@@ -1,7 +1,6 @@
 import pandas as pd 
 import numpy as np
 import numbers
-import matplotlib.pyplot as plt
 from collections import defaultdict
 
 verbose = True
@@ -27,6 +26,26 @@ class RegionMetrics:
         self.err_minus = max(0, self.mean - self.q16)
         self.err_plus  = max(0, self.q84 - self.mean)
         self.corrected_slope, _, _ = linear_regression(x.tolist(), y.tolist())
+
+def between(frame, start=None, end=None):
+    """Rows of `frame` with start <= index <= end (either bound optional).
+
+    On a sorted time index (harp data) this is a positional slice: it shares memory with
+    `frame` instead of copying it like a boolean mask would, and is faster. pandas'
+    copy-on-write keeps `frame` safe if the slice is modified later.
+    """
+    index = frame.index
+    if not index.is_monotonic_increasing:
+        keep = np.ones(len(frame), dtype=bool)
+        if start is not None:
+            keep &= index >= start
+        if end is not None:
+            keep &= index <= end
+        return frame.loc[keep]
+    i = 0 if start is None else index.searchsorted(start, side="left")
+    j = len(index) if end is None else index.searchsorted(end, side="right")
+    return frame.iloc[i:j]
+
 
 class Pulse:
     def __init__(self, signal: pd.DataFrame, registers: dict, approx_start: float, approx_end: float, next_pulse_start: float|None, previous_pulse_end: float|None):
@@ -55,12 +74,12 @@ class Pulse:
 
     def _slice_data(self, signal, approx_start, approx_end) -> None:
         """"Extracts the pulse region from the signal based on approximate start/end and refines it using quantiles."""
-        self.slice_df = signal.loc[(signal.index >= self.data_start) & (signal.index <= self.data_end)]
+        self.slice_df = between(signal, self.data_start, self.data_end)
 
         self.pulse_center = approx_start + 0.5 * (approx_end - approx_start)
 
-        first_half = self.slice_df.loc[(self.slice_df.index >= self.data_start) & (self.slice_df.index <= self.pulse_center)]
-        second_half = self.slice_df.loc[(self.slice_df.index >= self.pulse_center) & (self.slice_df.index <= self.data_end)]
+        first_half = between(self.slice_df, self.data_start, self.pulse_center)
+        second_half = between(self.slice_df, self.pulse_center, self.data_end)
 
         q5_1, q95_1 = np.percentile(first_half.iloc[:, 0], [5, 95])
         q5_2, q95_2 = np.percentile(second_half.iloc[:, 0], [5, 95])
@@ -73,9 +92,9 @@ class Pulse:
         self.pulse_end = (second_half.iloc[:, 0] <= trigger_end).idxmax()
         self.pulse_duration = self.pulse_end - self.pulse_start
 
-        self.plateau_region = self.slice_df.loc[(self.slice_df.index >= self.pulse_start) & (self.slice_df.index <= self.pulse_end)]
-        self.pre_pulse_region = self.slice_df.loc[self.slice_df.index <= self.pulse_start]
-        self.post_pulse_region = self.slice_df.loc[self.slice_df.index >= self.pulse_end]
+        self.plateau_region = between(self.slice_df, self.pulse_start, self.pulse_end)
+        self.pre_pulse_region = between(self.slice_df, end=self.pulse_start)
+        self.post_pulse_region = between(self.slice_df, start=self.pulse_end)
 
     def _compute_region_metrics(self) -> None:
         """"Computes metrics for each region, including peak, mean values and squareness."""
@@ -240,6 +259,7 @@ class Pulse:
         """
 
         if ax is None:
+            import matplotlib.pyplot as plt
             fig, ax = plt.subplots(figsize=(12, 5))
 
         slice_df = self.slice_df
@@ -434,6 +454,7 @@ def detect_pulses(first_der: np.ndarray, t: np.ndarray, prominence: float = 10.0
         print(f"Found {len(max_idx)} maxima and {len(min_idx)} minima")
 
         # --- Plot results ---
+        import matplotlib.pyplot as plt
         plt.figure(figsize=(10, 5))
         plt.plot(t, first_der, color='blue')
         plt.scatter(t[max_idx], first_der[max_idx], color='red', label='Local Maxima', zorder=5)
@@ -449,7 +470,8 @@ def detect_pulses(first_der: np.ndarray, t: np.ndarray, prominence: float = 10.0
 
     return df
 
-def slice_pulses(signal: pd.Series, register_dict: dict, pulses_df: pd.DataFrame) -> list[Pulse]:
+def slice_pulses(signal: pd.Series, register_dict: dict, pulses_df: pd.DataFrame,
+                 return_invalid: bool = False) -> list[Pulse] | tuple[list[Pulse], list[Pulse]]:
     """
     Extract Pulse objects from a signal using pulse start/end markers. Invalid pulses are skipped.
 
@@ -467,6 +489,7 @@ def slice_pulses(signal: pd.Series, register_dict: dict, pulses_df: pd.DataFrame
     -------
     list[Pulse]
         List of valid Pulse objects extracted from the signal.
+        With ``return_invalid=True``, a tuple ``(valid, invalid)`` instead.
     """
     pulses = []
     invalid_pulses = []
@@ -493,6 +516,8 @@ def slice_pulses(signal: pd.Series, register_dict: dict, pulses_df: pd.DataFrame
             print(f"Example of pulse number {n_pulse}: {pulses[n_pulse-1]}")
             pulses[n_pulse-1].plot()
     
+    if return_invalid:
+        return pulses, invalid_pulses
     return pulses
 
 def group_pulses(pulses: list[Pulse], metrics: list[str], channel_cfg: dict, rig_info: dict

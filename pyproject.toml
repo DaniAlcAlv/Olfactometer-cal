@@ -32,3 +32,7 @@ where = ["src"]
 dev = [
     "ipykernel>=7.3.0",
 ]
+viewer = [
+    "marimo>=0.25.2",
+    "plotly>=7.2.0",
+]

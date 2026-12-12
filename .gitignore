@@ -22,6 +22,9 @@ local
 
 
 
+# marimo session cache (cell outputs saved by `marimo edit`)
+__marimo__/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

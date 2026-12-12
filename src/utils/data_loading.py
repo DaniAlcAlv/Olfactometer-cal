@@ -4,7 +4,10 @@ import pandas as pd
 import json
 from pathlib import Path
 
-from .s3_loading import resolve_session
+import functools
+
+from .s3_loading import (LOGS_INCLUDE, OLF_ALOG_INCLUDE, OLF_INCLUDE, device_include, events_include,
+                         is_s3_uri, list_devices, resolve_session)
 
 verbose = True
 
@@ -28,7 +31,7 @@ def load_channel_info(base_path: str) -> tuple[dict[str], bool] :
 
     `base_path` may be a local folder or an `s3://bucket/session` URI.   """
 
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=LOGS_INCLUDE)
 
     tsk_lgc = _read_json(str(Path(base_path) / "behavior" / "Logs" / "tasklogic_input.json"))
  
@@ -73,14 +76,16 @@ def load_channel_info(base_path: str) -> tuple[dict[str], bool] :
     else:
         is_calibration = False
         rig_data = _read_json(str(Path(base_path) / "behavior" / "Logs" / "rig_input.json"))
+        calibration = rig_data["harp_olfactometer"]["calibration"]
+        # current rigs keep channel_config directly under calibration; older ones under calibration.input
+        config = calibration.get("channel_config") or (calibration.get("input") or {}).get("channel_config", {})
         for num in range(0, 4):
-            print("aaaa", rig_data["harp_olfactometer"]["calibration"]["input"]["channel_config"])
             try:
-                channel_cfg["Channel"+str(num)] = {}  
-                channel_cfg["Channel"+str(num)]["odorant"] = rig_data["harp_olfactometer"]["calibration"]["input"]["channel_config"][str(num)]["odorant"]
-                channel_cfg["Channel"+str(num)]["flow_rate"] = rig_data["harp_olfactometer"]["calibration"]["input"]["channel_config"][str(num)]["flow_rate"]
-                channel_cfg["Channel"+str(num)]["odorant_dilution"] = rig_data["harp_olfactometer"]["calibration"]["input"]["channel_config"][str(num)]["odorant_dilution"]
-            except:
+                channel_cfg["Channel"+str(num)] = {}
+                channel_cfg["Channel"+str(num)]["odorant"] = config[str(num)]["odorant"]
+                channel_cfg["Channel"+str(num)]["flow_rate"] = config[str(num)]["flow_rate"]
+                channel_cfg["Channel"+str(num)]["odorant_dilution"] = config[str(num)]["odorant_dilution"]
+            except (KeyError, TypeError):
                 print(f"Error when reading channel{num} in the rig input json for a real session")
 
     # --- PRINT INFO ---
@@ -95,7 +100,7 @@ def load_rig_info(base_path: str) -> dict[str, str] :
     dict
         {"computer_name": "DTXXXXXXX", "rig_name": "YY"}
     """
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=LOGS_INCLUDE)
     # LOAD RIG INFO (COMPUTER AND RIG NAME) 
     rig_data = _read_json(str(Path(base_path) / "behavior" / "Logs" / "rig_input.json"))
     
@@ -114,7 +119,7 @@ def load_sw_register(base_path: str, register: str) -> pd.DataFrame:
     Reads a register, such as ActivePatch, ActiveSite, or any of the others located in the <base_path>/behavior/SoftwareEvents directory. 
     Returns a dataframe with these columns: 'timestamp' and the flattened keys from 'data' 
     """ 
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=events_include(register))
 
     rows = []
     events_dir = Path(base_path) / "behavior" / "SoftwareEvents"
@@ -147,7 +152,7 @@ def load_olf_registers(base_path: str) -> dict[str, pd.DataFrame|pd.Series]:
     """
     Reads the registers from the harp files and returns a dictionary, where the keys correspond to olfactometer registers and are pd.DataFrames.
     """ 
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=OLF_INCLUDE)
     register_dict = {}
     OlfReader = harp.create_reader(str(Path(base_path) / "behavior" / "Olfactometer.harp"), include_common_registers=False)
 
@@ -170,7 +175,7 @@ def load_olf_and_alog(base_path: str, alog_channel: str = 'Channel0') -> dict[st
         -The 'Analog' key contains a pd.Series of the PID signal recorded from <channel>, 
         -The other keys correspond to olfactometer registers and are pd.DataFrames.
     """ 
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=OLF_ALOG_INCLUDE)
     register_dict = load_olf_registers(base_path)
     AlogReader = harp.create_reader(str(Path(base_path) / "behavior" / "AnalogInput.harp"), include_common_registers=False)
     register_dict['Analog'] = AlogReader.AnalogData.read()[alog_channel]
@@ -179,8 +184,10 @@ def load_olf_and_alog(base_path: str, alog_channel: str = 'Channel0') -> dict[st
 
 def available_devices(base_path: str) -> list[str]:
     """Reads the behavior folder and returns a list of possible harp device files to read registers from. 
-    This is useful to detect which registers are available in a given folder, as some sessions may not have all the registers""" 
-    base_path = resolve_session(base_path)
+    This is useful to detect which registers are available in a given folder, as some sessions may not have all the registers
+    For an s3:// URI the bucket listing is used, so nothing is downloaded.""" 
+    if is_s3_uri(base_path):
+        return list_devices(base_path)
     devices = []
     for file in os.listdir(Path(base_path) / "behavior"):
         if file.endswith(".harp"):
@@ -190,9 +197,16 @@ def available_devices(base_path: str) -> list[str]:
 
 def possible_registers(base_path: str, harp_name: str) -> list[str]:
     """Returns a list of possible registers to read from a given HARP device folder. Useful to detect which registers are available in a given device."""
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=device_include(harp_name))
     registers = read_harp_register(base_path, harp_name, register_name=None)  # This will raise an error if the device doesn't exist
     return sorted(registers.keys())
+
+@functools.lru_cache(maxsize=64)
+def _reader(device_path: str, include_common_registers: bool):
+    """One harp reader per device folder: building it parses device.yml (~0.13 s), and
+    readers only hold paths, so reusing them is safe."""
+    return harp.create_reader(device_path, include_common_registers=include_common_registers)
+
 
 def read_harp_register(
     base_path: str,
@@ -209,10 +223,10 @@ def read_harp_register(
       - str   -> read one -> DataFrame (unless always_dict=True -> dict)
       - list  -> read many -> dict[str, DataFrame]
     """
-    base_path = resolve_session(base_path)
+    base_path = resolve_session(base_path, include=device_include(harp_name))
 
     device_path = str(Path(base_path) / "behavior" / harp_name)
-    reader = harp.create_reader(device_path, include_common_registers=include_common_registers)
+    reader = _reader(device_path, include_common_registers)
 
     def _read_one(name: str) -> pd.DataFrame:
         try:
