@@ -21,6 +21,11 @@ from plotly.subplots import make_subplots
 
 #: Categorical slots, fixed order (never cycled past 8; a 9th entity folds to OTHER).
 PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+#: Sessions 9-16 in a comparison: a variant of slots 1-8, same order (session 9 is the
+#: blue's variant...). Darker except the purple, which is lighter: chosen to keep each
+#: colour as far as possible (OKLab, also under simulated protanopia / deuteranopia)
+#: from the other 15, at least 15 from its own base and readable on white.
+PALETTE_VARIANTS = ["#113865", "#8e421c", "#00604d", "#9b6a00", "#98516e", "#003e0a", "#a997ee", "#6a2020"]
 OTHER = "#9c9c9c"
 #: Status colours, reserved for QC states (always shown with a text label too).
 STATUS = {"PASS": "#0aac23", "WARN": "#fbb315", "FAIL": "#dc3c3d", "SKIP": "#9c9c9c", "ERROR": "#dc3c3d"}
@@ -29,6 +34,12 @@ FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
 
 #: Above this many points a trace is decimated (min/max per bucket keeps the peaks).
 MAX_POINTS = 20_000
+#: Points shared by all the traces of one overlay figure (Channels, Compare). Keeps a
+#: 10-session comparison at ~1 MB per figure; marimo refuses outputs over 10 MB.
+FIGURE_POINTS = 100_000
+#: Per-trace limits within that budget: never fewer than this (shape and edges stay
+#: readable at plot width), never more than this (no gain on screen).
+TRACE_POINTS_MIN, TRACE_POINTS_MAX = 600, 3_000
 #: Above this many valve openings, PID background bands are skipped (the valve lane stays).
 MAX_BANDS = 400
 
@@ -44,8 +55,10 @@ def valve_color(olfactometer: int, channel: int) -> str:
 
 
 def session_colors(names) -> dict[str, str]:
-    """Colour per session name, in the order given; sessions past the 8th share grey."""
-    return {n: (PALETTE[i] if i < len(PALETTE) else OTHER) for i, n in enumerate(names)}
+    """Colour per session name, in the order given: the palette for sessions 1-8, its
+    variants for 9-16 (PALETTE_VARIANTS), grey past the 16th."""
+    colors = PALETTE + PALETTE_VARIANTS
+    return {n: (colors[i] if i < len(colors) else OTHER) for i, n in enumerate(names)}
 
 
 def _rgba(hex_color: str, alpha: float) -> str:
@@ -54,13 +67,14 @@ def _rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r},{g},{b},{alpha})"
 
 
-def _shades(hex_color: str, n: int) -> list[str]:
+def _shades(hex_color: str, n: int, spread: tuple[float, float] = (-0.55, 0.45)) -> list[str]:
     """`n` shades of one hue, light to dark (tint with white, then shade with black), so
-    repeats of a channel keep the channel's colour but stay distinguishable."""
+    repeats of a channel keep the channel's colour but stay distinguishable. `spread`:
+    how far towards white (negative) and black (positive) the lightest and darkest go."""
     h = hex_color.lstrip("#")
     rgb = np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], dtype=float)
     out = []
-    for t in (np.linspace(-0.55, 0.45, n) if n > 1 else [0.0]):
+    for t in (np.linspace(*spread, n) if n > 1 else [0.0]):
         mixed = rgb + (255 - rgb) * -t if t < 0 else rgb * (1 - t)
         out.append("#" + "".join(f"{int(round(v)):02x}" for v in mixed))
     return out
@@ -86,15 +100,27 @@ def _decimate(series: pd.Series, max_points: int = MAX_POINTS) -> pd.Series:
     if n <= max_points:
         return series
     bucket = int(np.ceil(n / (max_points / 2)))
-    values = series.to_numpy()
-    index = series.index.to_numpy()
-    keep = []
-    for start in range(0, n, bucket):
-        chunk = values[start:start + bucket]
-        lo, hi = start + int(np.nanargmin(chunk)), start + int(np.nanargmax(chunk))
-        keep.extend(sorted((lo, hi)))
-    keep = np.unique(keep)
-    return pd.Series(values[keep], index=index[keep], name=series.name)
+    values = series.to_numpy(dtype=float)
+    n_buckets = int(np.ceil(n / bucket))
+    padded = np.full(n_buckets * bucket, np.nan)
+    padded[:n] = values
+    chunks = padded.reshape(n_buckets, bucket)
+    filled = ~np.isnan(chunks).all(axis=1)              # all-NaN buckets have no min/max
+    offsets = np.arange(n_buckets)[filled] * bucket
+    lo = offsets + np.nanargmin(chunks[filled], axis=1)
+    hi = offsets + np.nanargmax(chunks[filled], axis=1)
+    keep = np.unique(np.concatenate([lo, hi]))          # sorted, so time stays in order
+    return series.iloc[keep]
+
+
+def _trace_budget(n_traces: int) -> int:
+    """Points per trace when `n_traces` share one figure (FIGURE_POINTS)."""
+    return int(np.clip(FIGURE_POINTS // max(n_traces, 1), TRACE_POINTS_MIN, TRACE_POINTS_MAX))
+
+
+def _f32(values) -> np.ndarray:
+    """float32 for plotting: plotly sends it as 4 bytes a value instead of 8."""
+    return np.asarray(values, dtype=np.float32)
 
 
 def _break_gaps(series: pd.Series, max_gap: float = 0.5) -> pd.Series:
@@ -323,16 +349,17 @@ def channel_plot(result, channel: str, pid_range=None, subtract_baseline=False) 
     fig = make_subplots(rows=2, cols=2, shared_xaxes=True, shared_yaxes="rows",
                         row_heights=[0.65, 0.35], vertical_spacing=0.06, horizontal_spacing=0.04,
                         subplot_titles=("End valve", "Odor valve", "", ""))
+    budget = _trace_budget(len(pulses))
     for col, by_end in ((1, True), (2, False)):
         group = sorted((p for p in pulses if p.created_by_envalve == by_end), key=lambda p: p.idx)
         for k, p in enumerate(group):
-            y = p.slice_df.iloc[:, 0]
+            y = _decimate(p.slice_df.iloc[:, 0], budget)
             if subtract_baseline:
                 y = y - p.pre_pulse.mean
-            x = y.index.to_numpy() - p.pulse_start
+            x = _f32(y.index.to_numpy() - p.pulse_start)
             label = f"repeat {p.idx}"
             color = shade_of[p.idx]
-            fig.add_trace(go.Scattergl(x=x, y=y.to_numpy(), mode="lines", name=label,
+            fig.add_trace(go.Scattergl(x=x, y=_f32(y), mode="lines", name=label,
                                        legendgroup=label, showlegend=label not in in_legend,
                                        legendrank=p.idx, line=dict(color=color, width=1.4),
                                        hovertemplate=f"{label}: %{{y:.0f}}<extra></extra>"),
@@ -374,9 +401,10 @@ def compare_overview(results: dict, pid_range=None) -> go.Figure | None:
         return None
     colors = session_colors(results)
     fig = go.Figure()
+    budget = min(MAX_POINTS // 2, FIGURE_POINTS // len(with_pid))
     for name, r in with_pid.items():
-        pid = _decimate(r.pid, MAX_POINTS // 2)
-        fig.add_trace(go.Scattergl(x=pid.index - r.t0, y=pid.values, mode="lines", name=name,
+        pid = _decimate(r.pid, budget)
+        fig.add_trace(go.Scattergl(x=_f32(pid.index - r.t0), y=_f32(pid), mode="lines", name=name,
                                    line=dict(color=colors[name], width=1.2),
                                    hovertemplate="%{y:.0f}"))
     fig.update_xaxes(title_text="Time from session start (s)")
@@ -392,19 +420,25 @@ def compare_channel(results: dict, channel: str, valve: str = "odor valve",
     colors = session_colors(results)
     by_end = valve == "end valve"
     fig = go.Figure()
+    groups = {name: [p for p in r.pulses if p.active_channel == channel and p.created_by_envalve == by_end]
+              for name, r in results.items()}
+    budget = _trace_budget(sum(map(len, groups.values())))
+    # past 8 sessions, session k+8 is a variant of session k's colour: narrower repeat
+    # shading keeps the two sessions' repeats from running into each other
+    spread = (-0.55, 0.45) if len(results) <= len(PALETTE) else (-0.25, 0.2)
     for name, r in results.items():
-        group = [p for p in r.pulses if p.active_channel == channel and p.created_by_envalve == by_end]
+        group = groups[name]
         if not group:
             continue
-        shades = dict(enumerate(_shades(colors[name], max(p.idx for p in group) + 1)))
+        shades = dict(enumerate(_shades(colors[name], max(p.idx for p in group) + 1, spread)))
         # legend entry in the session's own colour; the repeat traces below hang off it
         fig.add_trace(go.Scattergl(x=[None], y=[None], mode="lines", name=name, legendgroup=name,
                                    line=dict(color=colors[name], width=2), hoverinfo="skip"))
         for p in sorted(group, key=lambda p: p.idx):
-            y = p.slice_df.iloc[:, 0]
+            y = _decimate(p.slice_df.iloc[:, 0], budget)
             if subtract_baseline:
                 y = y - p.pre_pulse.mean
-            fig.add_trace(go.Scattergl(x=y.index.to_numpy() - p.pulse_start, y=y.to_numpy(),
+            fig.add_trace(go.Scattergl(x=_f32(y.index.to_numpy() - p.pulse_start), y=_f32(y),
                                        mode="lines", name=f"{name} · repeat {p.idx}", legendgroup=name,
                                        showlegend=False, line=dict(color=shades[p.idx], width=1.2),
                                        hovertemplate=f"{name} · repeat {p.idx}: %{{y:.0f}}<extra></extra>"))
